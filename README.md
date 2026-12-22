@@ -97,7 +97,7 @@ Puedes conectar este servidor MCP a ChatGPT usando **Custom GPTs** con **Actions
    - O configura manualmente usando el schema OpenAPI/MCP.
 3. Para autenticación, elige **OAuth 2.0** o **Bearer Token** según tu configuración.
 4. Una vez conectado, puedes preguntar en lenguaje natural cosas como:
-   - _"¿Cuál es el consumo de agua de hoy en el edificio?"_
+   - _"¿Cuál fue el consumo de agua de ayer en el edificio?"_
    - _"Muéstrame los departamentos con mayor consumo ayer"_
    - _"¿Cómo está la salud de las baterías de los medidores?"_
    - _"Dame el historial de facturación del edificio principal"_
@@ -165,13 +165,13 @@ claude mcp add aquatrack --type streamable-http \
 | `list_apartments` | Departamentos de un edificio |
 | `get_apartment` | Detalle de departamento + última lectura |
 | `get_apartment_consumption_history` | Consumo diario de un departamento (~30 días) |
-| `get_building_overview` | Resumen del edificio: consumo hoy, cambio %, top consumidores, estado gateways |
+| `get_building_overview` | Resumen del edificio: consumo de ayer, cambio %, top consumidores, gateways conectados y medidores que dejaron de enviar |
 | `get_top_consumers` | Top consumidores de ayer en un edificio |
 | `get_building_billing` | Historial de facturación mensual (m³ y Bs) |
 | `get_building_daily_change` | Cambio porcentual en consumo diario del edificio |
-| `list_centrals` | Gateways IoT de un edificio |
+| `list_centrals` | Gateways IoT de un edificio: cuáles están conectados, desde cuándo no reporta cada uno y qué medidores dejaron de enviar |
 | `list_water_meters` | Todos los medidores con salud de batería (super_admin) |
-| `recalculate_consumption` | Recalcula consumo diario (admin, idempotente) |
+| `recalculate_consumption` | Crea el consumo de ayer de los edificios que todavía no lo tienen, sin cambiar los que ya existen (super_admin, idempotente) |
 | `analyze_building_consumption` | Análisis profundo del consumo de un edificio (tendencias, costo) |
 | `detect_potential_leaks` | Detecta posibles fugas analizando anomalías en departamentos |
 | `generate_executive_summary` | Resumen ejecutivo del edificio (estado general, tendencias, alertas) |
