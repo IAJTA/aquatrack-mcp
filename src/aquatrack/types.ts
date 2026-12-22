@@ -43,7 +43,9 @@ export interface ApartmentWithRelations {
 
 export interface WaterReading {
   latestReading: string;
+  /** Water used today. Without a reading today it means nothing ("0.00" or "-"). */
   dailyConsumption: string;
+  hasReadingToday: boolean;
 }
 
 export interface DailyConsumptionPoint {
