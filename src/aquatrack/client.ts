@@ -7,6 +7,7 @@ import type {
   Building,
   BuildingDailyChange,
   BuildingDailyConsumption,
+  BuildingDailyRun,
   BuildingMonthlyConsumption,
   Central,
   DailyConsumptionPoint,
@@ -215,7 +216,7 @@ export class AquaTrackClient {
   ): Promise<ApartmentMonthlyByBuilding[]> {
     return this.request(
       "GET",
-      `/api/v1/apartments-consumption/monthly/${encodeURIComponent(buildingId)}?month=${encodeURIComponent(month)}`,
+      `/api/v1/apartments-consumption/monthly/by-building/${encodeURIComponent(buildingId)}?month=${encodeURIComponent(month)}`,
     );
   }
 
@@ -259,18 +260,8 @@ export class AquaTrackClient {
     return this.request("GET", "/api/v1/water-meters");
   }
 
-  recalculateBuildingDaily(): Promise<{ message: string }> {
+  recalculateBuildingDaily(): Promise<BuildingDailyRun> {
     return this.request("POST", "/api/v1/building-consumption/run-daily");
-  }
-
-  recalculateApartmentsDaily(): Promise<{
-    message: string;
-    timestamp: string;
-  }> {
-    return this.request(
-      "POST",
-      "/api/v1/apartments-consumption/calculate-daily",
-    );
   }
 
   private async request<T>(

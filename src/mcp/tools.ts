@@ -220,9 +220,11 @@ export function registerAquaTrackTools(
         );
       }
       const guidance =
-        p.role === "admin" || p.role === "super_admin"
-          ? "As an admin you can use all building/consumption tools — start with list_buildings or get_building_overview."
-          : "As an owner/tenant, start with my_apartments to see your apartments and their consumption.";
+        p.role === "super_admin"
+          ? "As a super_admin you can use all building/consumption tools — start with list_buildings or get_building_overview."
+          : p.role === "admin"
+            ? "As an admin you can use the building/consumption tools, except list_water_meters and recalculate_consumption (super_admin only) — start with list_buildings or get_building_overview."
+            : "As an owner/tenant, start with my_apartments to see your apartments and their consumption.";
       return result(
         joinLines([
           `Connected to AquaTrack as ${p.email} (role: ${p.role}).`,
@@ -463,7 +465,7 @@ export function registerAquaTrackTools(
     {
       title: "Building water overview",
       description:
-        "One-shot situational summary for a building: today's total consumption, the day-over-day change %, the top water consumers from yesterday, and IoT gateway (central) status. The fastest way to answer 'how is building X doing?'.",
+        "One-shot situational summary for a building: yesterday's total consumption, the day-over-day change %, the top water consumers from yesterday, and IoT gateway (central) status. The fastest way to answer 'how is building X doing?'.",
       inputSchema: {
         ...buildingArgs,
         topLimit: z
@@ -497,10 +499,10 @@ export function registerAquaTrackTools(
 
         if (daily.status === "fulfilled" && daily.value) {
           lines.push(
-            `Today's consumption: ${m3(daily.value.consumption)} (as of ${daily.value.date})`,
+            `Yesterday's consumption: ${m3(daily.value.consumption)} (${daily.value.date})`,
           );
         } else {
-          lines.push("Today's consumption: not yet calculated.");
+          lines.push("Yesterday's consumption: not available.");
         }
         if (change.status === "fulfilled" && change.value) {
           lines.push(
@@ -525,7 +527,7 @@ export function registerAquaTrackTools(
         return result(joinLines(lines), {
           buildingId: id,
           building: building.status === "fulfilled" ? building.value : null,
-          today: daily.status === "fulfilled" ? daily.value : null,
+          yesterday: daily.status === "fulfilled" ? daily.value : null,
           changePercentage:
             change.status === "fulfilled"
               ? (change.value?.changePercentage ?? null)
@@ -745,40 +747,26 @@ export function registerAquaTrackTools(
   server.registerTool(
     "recalculate_consumption",
     {
-      title: "Recalculate today's consumption",
+      title: "Create yesterday's missing building consumption",
       description:
-        "Safely re-run AquaTrack's daily consumption roll-up from the raw meter readings (normally scheduled automatically). Idempotent: it recomputes derived totals only and never creates, edits or deletes buildings, apartments, users or bills. Requires the 'admin' role.",
-      inputSchema: {
-        scope: z
-          .enum(["all", "buildings", "apartments"])
-          .optional()
-          .describe(
-            "Which roll-up to recompute: 'buildings', 'apartments', or 'all' (default).",
-          ),
-      },
+        "Create yesterday's consumption for the buildings that don't have it yet (AquaTrack normally does this by itself every night). Idempotent: it never changes consumption that already exists, doesn't calculate apartment consumption (apartments without it count as 0), and never creates, edits or deletes buildings, apartments, users or bills. NOTE: requires the 'super_admin' role; other roles will get a permission error.",
+      inputSchema: {},
       annotations: SAFE_TRIGGER,
     },
-    withClient(
-      async (client, a: { scope?: "all" | "buildings" | "apartments" }) => {
-        const scope = a.scope ?? "all";
-        const out: Record<string, unknown> = {};
-        const lines: string[] = [];
-        if (scope === "all" || scope === "buildings") {
-          const r = await client.recalculateBuildingDaily();
-          out.buildings = r;
-          lines.push(`Buildings: ${r.message ?? "recalculated"}`);
+    withClient(async (client) => {
+      // The API's message says it went well even when a building failed, so it is left out.
+      const { message, ...run } = await client.recalculateBuildingDaily();
+      let summary = `Yesterday's consumption was created for ${run.successCount} of ${run.processedBuildings} buildings; `;
+      if (run.skippedCount === undefined) {
+        summary += `${run.failedCount} already had it or could not be calculated.`;
+      } else {
+        summary += `${run.skippedCount} already had it and ${run.failedCount} could not be calculated.`;
+        if (run.failedCount > 0) {
+          summary += " Buildings without apartments can't be calculated.";
         }
-        if (scope === "all" || scope === "apartments") {
-          const r = await client.recalculateApartmentsDaily();
-          out.apartments = r;
-          lines.push(`Apartments: ${r.message ?? "recalculated"}`);
-        }
-        return result(
-          joinLines(["Daily consumption recalculation triggered.", ...lines]),
-          out,
-        );
-      },
-    ),
+      }
+      return result(summary, { summary, buildings: run });
+    }),
   );
 
   // Analytical tools
@@ -788,7 +776,7 @@ export function registerAquaTrackTools(
     {
       title: "Analyze building consumption",
       description:
-        "Deep analysis of a building's water consumption: today's usage, day-over-day change, 6-month trend (rising/falling/stable), average monthly cost per m³. Use to understand consumption patterns and cost efficiency. (Do not call get_building_billing to supplement this analysis if data is missing, as they share the same data source).",
+        "Deep analysis of a building's water consumption: yesterday's usage, day-over-day change, 6-month trend (rising/falling/stable), average monthly cost per m³. Use to understand consumption patterns and cost efficiency. (Do not call get_building_billing to supplement this analysis if data is missing, as they share the same data source).",
       inputSchema: { ...buildingArgs },
       annotations: READ_ONLY,
     },
@@ -806,10 +794,10 @@ export function registerAquaTrackTools(
         `📊 Consumption Analysis — ${name}`,
       ];
 
-      // Today
+      // Yesterday
       if (dailyS.status === "fulfilled" && dailyS.value) {
         lines.push(
-          `Today: ${m3(dailyS.value.consumption)} (${dailyS.value.date})`,
+          `Yesterday: ${m3(dailyS.value.consumption)} (${dailyS.value.date})`,
         );
       }
       if (changeS.status === "fulfilled" && changeS.value) {
@@ -879,7 +867,7 @@ export function registerAquaTrackTools(
 
       return result(joinLines(lines), {
         buildingId: id,
-        today: dailyS.status === "fulfilled" ? dailyS.value : null,
+        yesterday: dailyS.status === "fulfilled" ? dailyS.value : null,
         changePercentage:
           changeS.status === "fulfilled"
             ? (changeS.value?.changePercentage ?? null)
@@ -1048,7 +1036,7 @@ export function registerAquaTrackTools(
     {
       title: "Executive summary",
       description:
-        "Generates a comprehensive executive summary for a building: overall status rating (🟢/🟡/🔴), today's consumption with trend, 3-month billing trend, top consumers, IoT gateway health, and key alerts. Ideal for a quick management briefing. (Do not call get_building_overview, get_building_billing, or get_top_consumers alongside this tool, as it already includes that data).",
+        "Generates a comprehensive executive summary for a building: overall status rating (🟢/🟡/🔴), yesterday's consumption with trend, 3-month billing trend, top consumers, IoT gateway health, and key alerts. Ideal for a quick management briefing. (Do not call get_building_overview, get_building_billing, or get_top_consumers alongside this tool, as it already includes that data).",
       inputSchema: { ...buildingArgs },
       annotations: READ_ONLY,
     },
@@ -1104,10 +1092,10 @@ export function registerAquaTrackTools(
         "",
       ];
 
-      // Today
+      // Yesterday
       if (dailyS.status === "fulfilled" && dailyS.value) {
         lines.push(
-          `Today: ${m3(dailyS.value.consumption)} (change: ${pct(changePct)})`,
+          `Yesterday: ${m3(dailyS.value.consumption)} (change: ${pct(changePct)})`,
         );
       }
 
@@ -1155,7 +1143,7 @@ export function registerAquaTrackTools(
         building,
         status: statusLabel,
         alerts,
-        today: dailyS.status === "fulfilled" ? dailyS.value : null,
+        yesterday: dailyS.status === "fulfilled" ? dailyS.value : null,
         changePercentage: changePct,
         monthly,
         topConsumers: top,
@@ -1527,23 +1515,24 @@ export function registerAquaTrackTools(
                 .month
             : null);
 
+        let apartmentBreakdown: string | null = null;
         if (targetMonth) {
           try {
             const aptMonthly = await client.getApartmentsMonthlyByBuilding(
               id,
               targetMonth,
             );
-            if (aptMonthly.length >= 3) {
+            // With fewer than 6 apartments none can be more than 2σ away from the average.
+            if (aptMonthly.length >= 6) {
               const values = aptMonthly.map((r) => num(r.consumption));
               const mean = values.reduce((s, v) => s + v, 0) / values.length;
               const variance =
                 values.reduce((s, v) => s + (v - mean) ** 2, 0) / values.length;
               const stdDev = Math.sqrt(variance);
 
+              apartmentBreakdown = `Apartment breakdown (${targetMonth}): avg ${m3(mean)}, σ ${m3(stdDev)} (${aptMonthly.length} apts)`;
               lines.push("");
-              lines.push(
-                `Apartment breakdown (${targetMonth}): avg ${m3(mean)}, σ ${m3(stdDev)} (${aptMonthly.length} apts)`,
-              );
+              lines.push(apartmentBreakdown);
 
               for (const r of aptMonthly) {
                 const val = num(r.consumption);
@@ -1569,11 +1558,16 @@ export function registerAquaTrackTools(
                   "  ✅ All apartments within normal range for this month.",
                 );
               }
+            } else {
+              apartmentBreakdown = `Not enough apartments with data for ${targetMonth} to compare them (${aptMonthly.length}).`;
+              lines.push(apartmentBreakdown);
             }
-          } catch {
-            lines.push(
-              `Could not retrieve apartment breakdown for ${targetMonth}.`,
-            );
+          } catch (e) {
+            apartmentBreakdown =
+              e instanceof ApiError && e.status === 404
+                ? `No apartment consumption data saved for ${targetMonth}.`
+                : `Could not retrieve apartment breakdown for ${targetMonth}.`;
+            lines.push(apartmentBreakdown);
           }
         }
 
@@ -1581,6 +1575,7 @@ export function registerAquaTrackTools(
           buildingId: id,
           anomalies,
           monthAnalyzed: targetMonth,
+          apartmentBreakdown,
         });
       },
     ),
@@ -1674,7 +1669,7 @@ export function registerAquaTrackTools(
       if (changePct > 25) {
         recs.push({
           priority: "HIGH",
-          action: `Today's consumption spiked ${pct(changePct)} vs yesterday. Investigate for burst pipe, valve issue, or unusual tenant activity.`,
+          action: `Yesterday's consumption spiked ${pct(changePct)} vs the day before. Investigate for burst pipe, valve issue, or unusual tenant activity.`,
         });
       }
 
@@ -1836,10 +1831,10 @@ export function registerAquaTrackTools(
         );
       }
 
-      // Today's consumption
+      // Yesterday's consumption
       if (dailyS.status === "fulfilled" && dailyS.value) {
         lines.push("");
-        lines.push("── Today ──");
+        lines.push("── Yesterday ──");
         lines.push(
           `Consumption: ${m3(dailyS.value.consumption)} (change: ${pct(changePct)})`,
         );
@@ -1899,7 +1894,7 @@ export function registerAquaTrackTools(
         status: scoreLabel,
         issues,
         building,
-        today: dailyS.status === "fulfilled" ? dailyS.value : null,
+        yesterday: dailyS.status === "fulfilled" ? dailyS.value : null,
         changePercentage: changePct,
         monthly,
         topConsumers: top,
