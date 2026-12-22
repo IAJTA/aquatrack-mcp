@@ -13,6 +13,7 @@ import {
   AuthExpiredError,
 } from "../aquatrack/client.js";
 import type { Apartment } from "../aquatrack/types.js";
+import { describeConnection, getDeviceReport } from "./devices.js";
 import { bs, joinLines, m3, num, pct, result, round } from "./format.js";
 
 type Extra = RequestHandlerExtra<ServerRequest, ServerNotification>;
@@ -201,6 +202,17 @@ export function registerAquaTrackTools(
     );
   }
 
+  // The API answers 404 when a building has no consumption for yesterday or no bills yet.
+  // Any other error must reach the user: hidden, it would make missing data look like good news.
+  async function emptyOn404<T, E>(call: Promise<T>, empty: E): Promise<T | E> {
+    try {
+      return await call;
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 404) return empty;
+      throw e;
+    }
+  }
+
   // whoami
 
   server.registerTool(
@@ -279,7 +291,7 @@ export function registerAquaTrackTools(
         (e) =>
           `• #${e.apartment.apartmentNumber} — ${e.buildingName}` +
           (e.reading
-            ? ` · reading ${round(e.reading.latestReading)}, daily ${m3(e.reading.dailyConsumption)}`
+            ? ` · reading ${e.reading.latestReading === "-" ? "unavailable" : round(e.reading.latestReading)}, daily ${e.reading.hasReadingToday ? m3(e.reading.dailyConsumption) : "unknown (no reading today)"}`
             : ""),
       );
       return result(
@@ -399,11 +411,11 @@ export function registerAquaTrackTools(
           joinLines([
             `Apartment #${apt.apartmentNumber} (floor ${apt.floor})`,
             apt.roomsNumber ? `Rooms: ${apt.roomsNumber}` : undefined,
-            reading
+            reading && reading.latestReading !== "-"
               ? `Latest meter reading: ${round(reading.latestReading)}`
               : "Latest meter reading: unavailable",
             reading
-              ? `Daily consumption: ${m3(reading.dailyConsumption)}`
+              ? `Daily consumption: ${reading.hasReadingToday ? m3(reading.dailyConsumption) : "unknown (no reading today)"}`
               : undefined,
           ]),
           { apartment: apt, reading },
@@ -485,55 +497,50 @@ export function registerAquaTrackTools(
       ) => {
         const id = await resolveBuildingId(client, a);
         const limit = a.topLimit ?? 5;
-        const [building, daily, change, top, centrals] =
-          await Promise.allSettled([
-            client.getBuilding(id),
-            client.getBuildingDaily(id),
-            client.getBuildingDailyChange(id),
-            client.getTopConsumers(id, limit),
-            client.getCentralsByBuilding(id),
-          ]);
+        const [building, daily, change, top, devices] = await Promise.all([
+          client.getBuilding(id),
+          emptyOn404(client.getBuildingDaily(id), null),
+          client.getBuildingDailyChange(id),
+          client.getTopConsumers(id, limit),
+          getDeviceReport(client, id),
+        ]);
 
-        const name = building.status === "fulfilled" ? building.value.name : id;
-        const lines: (string | undefined)[] = [`Overview — ${name}`];
+        const lines: string[] = [`Overview — ${building.name}`];
 
-        if (daily.status === "fulfilled" && daily.value) {
+        if (daily) {
           lines.push(
-            `Yesterday's consumption: ${m3(daily.value.consumption)} (${daily.value.date})`,
+            `Yesterday's consumption: ${m3(daily.consumption)} (${daily.date})`,
           );
         } else {
           lines.push("Yesterday's consumption: not available.");
         }
-        if (change.status === "fulfilled" && change.value) {
-          lines.push(
-            `Day-over-day change: ${pct(change.value.changePercentage)}`,
-          );
-        }
-        if (top.status === "fulfilled" && top.value.length > 0) {
-          lines.push(`Top ${top.value.length} consumers yesterday:`);
-          top.value.forEach((c, i) =>
+        lines.push(`Day-over-day change: ${pct(change.changePercentage)}`);
+        if (top.length > 0) {
+          lines.push(`Top ${top.length} consumers yesterday:`);
+          top.forEach((c, i) =>
             lines.push(
               `  ${i + 1}. #${c.apartmentNumber} (${c.username}) — ${m3(c.totalConsumption)}`,
             ),
           );
         }
-        if (centrals.status === "fulfilled") {
-          const active = centrals.value.filter((c) => c.isActive).length;
-          lines.push(
-            `IoT gateways (centrals): ${active}/${centrals.value.length} active`,
-          );
-        }
+        const deviceAlerts = [...devices.gatewayAlerts, ...devices.meterAlerts];
+        lines.push(
+          `IoT: ${devices.gatewaySummary}`,
+          ...deviceAlerts.map((a) => `⚠️ ${a}`),
+          ...devices.notes,
+        );
 
         return result(joinLines(lines), {
           buildingId: id,
-          building: building.status === "fulfilled" ? building.value : null,
-          yesterday: daily.status === "fulfilled" ? daily.value : null,
-          changePercentage:
-            change.status === "fulfilled"
-              ? (change.value?.changePercentage ?? null)
-              : null,
-          topConsumers: top.status === "fulfilled" ? top.value : [],
-          centrals: centrals.status === "fulfilled" ? centrals.value : [],
+          building,
+          yesterday: daily,
+          changePercentage: change.changePercentage,
+          topConsumers: top,
+          gatewaySummary: devices.gatewaySummary,
+          centrals: devices.gateways,
+          deviceAlerts,
+          notes: devices.notes,
+          silentApartments: devices.silentApartments,
         });
       },
     ),
@@ -666,29 +673,33 @@ export function registerAquaTrackTools(
     {
       title: "List IoT gateways (centrals)",
       description:
-        "List the central gateway devices installed in a building and whether each is active, including Wi-Fi SSID, MAC and install date. Use to check device/connectivity health.",
+        "List the central gateway devices installed in a building and whether each is connected right now or for how long it has sent no signal, including Wi-Fi SSID, MAC and install date. Also tells which apartments have a meter that stopped sending readings. Use to check device/connectivity health. connectionStatus is the real connection; isActive is only a mark set by hand.",
       inputSchema: { ...buildingArgs },
       annotations: READ_ONLY,
     },
     withClient(async (client, a: z.infer<z.ZodObject<typeof buildingArgs>>) => {
       const id = await resolveBuildingId(client, a);
-      const centrals = await client.getCentralsByBuilding(id);
-      if (centrals.length === 0)
-        return result("No central gateways are registered for this building.", {
-          buildingId: id,
-          centrals,
-        });
-      const active = centrals.filter((c) => c.isActive).length;
-      const lines = centrals.map(
-        (c) =>
-          `• Central ${c.id} — ${c.isActive ? "🟢 active" : "🔴 inactive"}${c.wifiSsid ? ` · Wi-Fi: ${c.wifiSsid}` : ""}${c.macAddress ? ` · MAC: ${c.macAddress}` : ""}`,
-      );
+      const devices = await getDeviceReport(client, id);
       return result(
         joinLines([
-          `${active}/${centrals.length} gateway(s) active:`,
-          ...lines,
+          devices.gateways.length > 0
+            ? `${devices.gatewaySummary}:`
+            : "No central gateways are registered for this building.",
+          ...devices.gateways.map(
+            (c) =>
+              `• ${c.name} (ID ${c.id}) — ${describeConnection(c).join(" ")}${c.isActive ? "" : " · marked as inactive"}${c.wifiSsid ? ` · Wi-Fi: ${c.wifiSsid}` : ""}${c.macAddress ? ` · MAC: ${c.macAddress}` : ""}`,
+          ),
+          ...devices.meterAlerts.map((a) => `⚠️ ${a}`),
+          ...devices.notes,
         ]),
-        { buildingId: id, centrals },
+        {
+          buildingId: id,
+          gatewaySummary: devices.gatewaySummary,
+          centrals: devices.gateways,
+          deviceAlerts: [...devices.gatewayAlerts, ...devices.meterAlerts],
+          notes: devices.notes,
+          silentApartments: devices.silentApartments,
+        },
       );
     }),
   );
@@ -782,38 +793,28 @@ export function registerAquaTrackTools(
     },
     withClient(async (client, a: z.infer<z.ZodObject<typeof buildingArgs>>) => {
       const id = await resolveBuildingId(client, a);
-      const [buildingS, dailyS, changeS, monthlyS] = await Promise.allSettled([
+      const [building, daily, change, monthly] = await Promise.all([
         client.getBuilding(id),
-        client.getBuildingDaily(id),
+        emptyOn404(client.getBuildingDaily(id), null),
         client.getBuildingDailyChange(id),
-        client.getBuildingMonthly(id, { months: 6 }),
+        emptyOn404(client.getBuildingMonthly(id, { months: 6 }), []),
       ]);
 
-      const name = buildingS.status === "fulfilled" ? buildingS.value.name : id;
-      const lines: (string | undefined)[] = [
-        `📊 Consumption Analysis — ${name}`,
-      ];
+      const lines: string[] = [`📊 Consumption Analysis — ${building.name}`];
 
       // Yesterday
-      if (dailyS.status === "fulfilled" && dailyS.value) {
-        lines.push(
-          `Yesterday: ${m3(dailyS.value.consumption)} (${dailyS.value.date})`,
-        );
+      if (daily) {
+        lines.push(`Yesterday: ${m3(daily.consumption)} (${daily.date})`);
+      } else {
+        lines.push("Yesterday: not available.");
       }
-      if (changeS.status === "fulfilled" && changeS.value) {
-        lines.push(
-          `Day-over-day change: ${pct(changeS.value.changePercentage)}`,
-        );
-      }
+      lines.push(`Day-over-day change: ${pct(change.changePercentage)}`);
 
       // Monthly analysis
       let trend: string | undefined;
-      const monthlyData: typeof monthlyS extends PromiseSettledResult<infer T>
-        ? T
-        : never = monthlyS.status === "fulfilled" ? monthlyS.value : [];
 
-      if (Array.isArray(monthlyData) && monthlyData.length >= 2) {
-        const sorted = [...monthlyData].sort((a, b) =>
+      if (monthly.length >= 2) {
+        const sorted = [...monthly].sort((a, b) =>
           a.month.localeCompare(b.month),
         );
         const totalConsumption = sorted.reduce(
@@ -841,14 +842,15 @@ export function registerAquaTrackTools(
           const secondHalf =
             sorted.slice(half).reduce((s, r) => s + num(r.consumption), 0) /
             (sorted.length - half);
-          const changePct =
-            firstHalf > 0 ? ((secondHalf - firstHalf) / firstHalf) * 100 : 0;
-          trend =
-            changePct > 10
-              ? `📈 RISING (+${round(changePct, 1)}%)`
-              : changePct < -10
-                ? `📉 FALLING (${round(changePct, 1)}%)`
-                : `➡️ STABLE (${round(changePct, 1)}%)`;
+          if (firstHalf > 0) {
+            const changePct = ((secondHalf - firstHalf) / firstHalf) * 100;
+            trend =
+              changePct > 10
+                ? `📈 RISING (+${round(changePct, 1)}%)`
+                : changePct < -10
+                  ? `📉 FALLING (${round(changePct, 1)}%)`
+                  : `➡️ STABLE (${round(changePct, 1)}%)`;
+          }
         }
 
         lines.push("");
@@ -867,12 +869,9 @@ export function registerAquaTrackTools(
 
       return result(joinLines(lines), {
         buildingId: id,
-        yesterday: dailyS.status === "fulfilled" ? dailyS.value : null,
-        changePercentage:
-          changeS.status === "fulfilled"
-            ? (changeS.value?.changePercentage ?? null)
-            : null,
-        monthly: Array.isArray(monthlyData) ? monthlyData : [],
+        yesterday: daily,
+        changePercentage: change.changePercentage,
+        monthly,
         trend: trend ?? null,
       });
     }),
@@ -911,8 +910,11 @@ export function registerAquaTrackTools(
         const limit = a.maxApartments ?? 20;
         const apts = await client.getApartmentsByBuilding(id);
 
-        // Analyze top consumers
-        const topConsumers = await client.getTopConsumers(id, limit);
+        // Analyze top consumers first. The API lists 50 at most.
+        const topConsumers = await client.getTopConsumers(
+          id,
+          Math.min(limit, 50),
+        );
         const topIds = new Set(topConsumers.map((c) => c.apartmentId));
         const toAnalyze = apts
           .filter((e) => topIds.has(e.apartment.id))
@@ -930,27 +932,26 @@ export function registerAquaTrackTools(
         }
 
         const risks: LeakRisk[] = [];
-        await Promise.allSettled(
+        let withoutData = 0;
+        const checks = await Promise.allSettled(
           toAnalyze.map(async (e) => {
             const apt = e.apartment;
-            const [historyS, readingS] = await Promise.allSettled([
+            const [history, reading] = await Promise.all([
               client.getApartmentDailyHistory(apt.id),
               client.getWaterReading(apt.id),
             ]);
 
-            const history =
-              historyS.status === "fulfilled" ? historyS.value : [];
-            const reading =
-              readingS.status === "fulfilled" ? readingS.value : null;
-
-            if (history.length < 7) return; // not enough data
+            if (history.length < 7 || !reading.hasReadingToday) {
+              withoutData += 1;
+              return;
+            }
 
             const values = history.map((h) => num(h.consumption));
             const mean = values.reduce((s, v) => s + v, 0) / values.length;
             const variance =
               values.reduce((s, v) => s + (v - mean) ** 2, 0) / values.length;
             const stdDev = Math.sqrt(variance);
-            const current = reading ? num(reading.dailyConsumption) : 0;
+            const current = num(reading.dailyConsumption);
 
             if (!e.tenant && !e.owner && current > 0) {
               risks.push({
@@ -962,6 +963,12 @@ export function registerAquaTrackTools(
                 avgConsumption: round(mean),
                 stdDev: round(stdDev),
               });
+              return;
+            }
+
+            // Days at 0 m³ are no history to compare today's use with
+            if (mean === 0 && current > 0) {
+              withoutData += 1;
               return;
             }
 
@@ -999,14 +1006,20 @@ export function registerAquaTrackTools(
           }),
         );
 
+        const failed = checks.filter((c) => c.status === "rejected").length;
+        const analyzed = toAnalyze.length - withoutData - failed;
+
         const lines: string[] = [
-          `🔍 Leak Detection — ${apts.length} apartments, ${toAnalyze.length} analyzed`,
+          `🔍 Leak Detection — ${apts.length} apartments, ${analyzed} analyzed`,
         ];
+        const notes: string[] = [];
 
         if (risks.length === 0) {
-          lines.push(
-            "✅ No potential leaks detected. All apartments are within normal consumption ranges.",
-          );
+          if (analyzed > 0) {
+            notes.push(
+              `✅ No potential leaks detected so far today in the ${analyzed} apartment(s) analyzed.`,
+            );
+          }
         } else {
           risks.sort((a, b) => {
             const order = { HIGH: 0, MEDIUM: 1, LOW: 2 };
@@ -1021,10 +1034,22 @@ export function registerAquaTrackTools(
           }
         }
 
-        return result(joinLines(lines), {
+        if (withoutData > 0) {
+          notes.push(
+            `${withoutData} apartment(s) could not be checked: fewer than 7 days of history, no earlier consumption to compare with, or no reading today.`,
+          );
+        }
+        if (failed > 0) {
+          notes.push(
+            `${failed} apartment(s) could not be checked: the AquaTrack API returned an error.`,
+          );
+        }
+
+        return result(joinLines([...lines, ...notes]), {
           buildingId: id,
           totalApartments: apts.length,
-          analyzed: toAnalyze.length,
+          analyzed,
+          notes,
           risks,
         });
       },
@@ -1042,27 +1067,20 @@ export function registerAquaTrackTools(
     },
     withClient(async (client, a: z.infer<z.ZodObject<typeof buildingArgs>>) => {
       const id = await resolveBuildingId(client, a);
-      const [buildingS, dailyS, changeS, monthlyS, topS, centralsS] =
-        await Promise.allSettled([
+      const [building, daily, change, monthly, top, devices] =
+        await Promise.all([
           client.getBuilding(id),
-          client.getBuildingDaily(id),
+          emptyOn404(client.getBuildingDaily(id), null),
           client.getBuildingDailyChange(id),
-          client.getBuildingMonthly(id, { months: 3 }),
+          emptyOn404(client.getBuildingMonthly(id, { months: 3 }), []),
           client.getTopConsumers(id, 5),
-          client.getCentralsByBuilding(id),
+          getDeviceReport(client, id),
         ]);
-
-      const name = buildingS.status === "fulfilled" ? buildingS.value.name : id;
-      const building =
-        buildingS.status === "fulfilled" ? buildingS.value : null;
 
       const alerts: string[] = [];
       let statusScore = 0;
 
-      const changePct =
-        changeS.status === "fulfilled"
-          ? (changeS.value?.changePercentage ?? 0)
-          : 0;
+      const changePct = change.changePercentage;
       if (Math.abs(changePct) > 30) {
         alerts.push(`Large day-over-day change: ${pct(changePct)}`);
         statusScore -= 2;
@@ -1070,11 +1088,16 @@ export function registerAquaTrackTools(
         statusScore -= 1;
       }
 
-      const centrals = centralsS.status === "fulfilled" ? centralsS.value : [];
-      const inactiveCentrals = centrals.filter((c) => !c.isActive);
-      if (inactiveCentrals.length > 0) {
-        alerts.push(`${inactiveCentrals.length} IoT gateway(s) inactive`);
-        statusScore -= inactiveCentrals.length;
+      alerts.push(...devices.gatewayAlerts, ...devices.meterAlerts);
+      if (devices.level !== "ok") {
+        const worst = devices.level === "critical" ? -3 : -1;
+        statusScore = Math.min(statusScore, worst);
+      }
+
+      // Without consumption there is nothing to call good
+      if (num(daily?.consumption) === 0) {
+        alerts.push("Yesterday's consumption is missing or 0 m³");
+        statusScore = Math.min(statusScore, -1);
       }
 
       const statusEmoji =
@@ -1087,20 +1110,19 @@ export function registerAquaTrackTools(
             : "Critical";
 
       const lines: (string | undefined)[] = [
-        `📋 Executive Summary — ${name}`,
+        `📋 Executive Summary — ${building.name}`,
         `Status: ${statusEmoji} ${statusLabel}`,
         "",
       ];
 
       // Yesterday
-      if (dailyS.status === "fulfilled" && dailyS.value) {
+      if (daily) {
         lines.push(
-          `Yesterday: ${m3(dailyS.value.consumption)} (change: ${pct(changePct)})`,
+          `Yesterday: ${m3(daily.consumption)} (change: ${pct(changePct)})`,
         );
       }
 
       // Billing trend
-      const monthly = monthlyS.status === "fulfilled" ? monthlyS.value : [];
       if (monthly.length > 0) {
         const sorted = [...monthly].sort((a, b) =>
           a.month.localeCompare(b.month),
@@ -1113,7 +1135,6 @@ export function registerAquaTrackTools(
       }
 
       // Top consumers
-      const top = topS.status === "fulfilled" ? topS.value : [];
       if (top.length > 0) {
         lines.push("");
         lines.push("Top consumers yesterday:");
@@ -1125,11 +1146,7 @@ export function registerAquaTrackTools(
       }
 
       // IoT status
-      if (centrals.length > 0) {
-        const active = centrals.filter((c) => c.isActive).length;
-        lines.push("");
-        lines.push(`IoT: ${active}/${centrals.length} gateways active`);
-      }
+      lines.push("", `IoT: ${devices.gatewaySummary}`, ...devices.notes);
 
       // Alerts
       if (alerts.length > 0) {
@@ -1143,11 +1160,14 @@ export function registerAquaTrackTools(
         building,
         status: statusLabel,
         alerts,
-        yesterday: dailyS.status === "fulfilled" ? dailyS.value : null,
+        notes: devices.notes,
+        yesterday: daily,
         changePercentage: changePct,
         monthly,
         topConsumers: top,
-        centrals,
+        gatewaySummary: devices.gatewaySummary,
+        centrals: devices.gateways,
+        silentApartments: devices.silentApartments,
       });
     }),
   );
@@ -1163,12 +1183,12 @@ export function registerAquaTrackTools(
         month1: z
           .string()
           .describe(
-            "First month to compare, in YYYY-MM format (e.g. '2026-05'). Assume 2026 if no year is provided.",
+            "First month to compare, in YYYY-MM format (e.g. '2026-05'). If no year is provided, use the most recent occurrence of that month.",
           ),
         month2: z
           .string()
           .describe(
-            "Second month to compare, in YYYY-MM format (e.g. '2026-06'). Assume 2026 if no year is provided.",
+            "Second month to compare, in YYYY-MM format (e.g. '2026-06'). If no year is provided, use the most recent occurrence of that month.",
           ),
       },
       annotations: READ_ONLY,
@@ -1198,7 +1218,7 @@ export function registerAquaTrackTools(
         if (!m1 && !m2) {
           return result(
             `No consumption data found for either ${a.month1} or ${a.month2}.`,
-            { buildingId: id },
+            { buildingId: id, month1: null, month2: null },
           );
         }
 
@@ -1257,13 +1277,11 @@ export function registerAquaTrackTools(
         );
 
         // Significance
-        if (m1 && m2) {
+        if (m1 && m2 && num(m1.consumption) > 0) {
           const pctChange =
-            num(m1.consumption) > 0
-              ? ((num(m2.consumption) - num(m1.consumption)) /
-                  num(m1.consumption)) *
-                100
-              : 0;
+            ((num(m2.consumption) - num(m1.consumption)) /
+              num(m1.consumption)) *
+            100;
           lines.push("");
           if (Math.abs(pctChange) > 20) {
             lines.push(
@@ -1316,11 +1334,13 @@ export function registerAquaTrackTools(
       const riskEntries: RiskEntry[] = [];
       const topMap = new Map(topConsumers.map((c) => [c.apartmentId, c]));
 
-      // Calculate average consumption from top consumers
+      // Calculate average consumption from top consumers. A meter that sent nothing counts as
+      // 0 m³ in the API: those zeros would lower the average and make normal use look high.
+      const consuming = topConsumers.filter((c) => num(c.totalConsumption) > 0);
       const avgConsumption =
-        topConsumers.length > 0
-          ? topConsumers.reduce((s, c) => s + num(c.totalConsumption), 0) /
-            topConsumers.length
+        consuming.length > 0
+          ? consuming.reduce((s, c) => s + num(c.totalConsumption), 0) /
+            consuming.length
           : 0;
       const p80Threshold = avgConsumption * 1.5;
 
@@ -1329,6 +1349,7 @@ export function registerAquaTrackTools(
       const histories = await Promise.allSettled(
         topToAnalyze.map((c) => client.getApartmentDailyHistory(c.apartmentId)),
       );
+      let withoutHistory = 0;
 
       for (let i = 0; i < topToAnalyze.length; i++) {
         const consumer = topToAnalyze[i];
@@ -1369,13 +1390,17 @@ export function registerAquaTrackTools(
             const recentAvg =
               recent3.reduce((s, h) => s + num(h.consumption), 0) /
               recent3.length;
-            if (olderAvg > 0 && recentAvg > olderAvg * 2) {
+            if (olderAvg === 0 && recentAvg > 0) {
+              withoutHistory += 1;
+            } else if (recentAvg > olderAvg * 2) {
               flags.push(
                 `Recent spike: ${m3(recentAvg)}/day vs prior avg ${m3(olderAvg)}/day`,
               );
               score += 40;
             }
           }
+        } else {
+          withoutHistory += 1;
         }
 
         if (flags.length > 0) {
@@ -1398,13 +1423,22 @@ export function registerAquaTrackTools(
 
       riskEntries.sort((a, b) => b.score - a.score);
 
-      const lines: string[] = [
-        `🎯 High-Risk Apartments — ${apts.length} total, ${topToAnalyze.length} analyzed`,
-      ];
+      // 0 m³ can also mean that the meter sent nothing yesterday
+      const analyzed = topToAnalyze.filter(
+        (c) => num(c.totalConsumption) > 0,
+      ).length;
+      const withoutConsumption = topToAnalyze.length - analyzed;
 
-      if (riskEntries.length === 0) {
-        lines.push("✅ No high-risk apartments detected.");
-      } else {
+      const lines: string[] = [
+        `🎯 High-Risk Apartments — ${apts.length} total, ${analyzed} analyzed`,
+      ];
+      const notes: string[] = [];
+
+      if (topToAnalyze.length === 0) {
+        notes.push(
+          "No apartment has consumption saved for yesterday, so none could be checked.",
+        );
+      } else if (riskEntries.length > 0) {
         lines.push(`${riskEntries.length} apartment(s) flagged:`);
         for (const r of riskEntries) {
           const emoji = r.score >= 50 ? "🔴" : r.score >= 30 ? "🟡" : "🟠";
@@ -1413,11 +1447,34 @@ export function registerAquaTrackTools(
           );
           lines.push(`     → ${r.recommendation}`);
         }
+      } else if (analyzed > 1) {
+        notes.push(
+          `✅ No high-risk apartments among yesterday's top ${analyzed} consumers.`,
+        );
       }
 
-      return result(joinLines(lines), {
+      if (consuming.length === 1) {
+        notes.push(
+          `Only #${consuming[0].apartmentNumber} shows more than 0 m³ for yesterday (${m3(consuming[0].totalConsumption)}), so it could not be compared with others.`,
+        );
+      }
+
+      if (withoutConsumption > 0) {
+        notes.push(
+          `${withoutConsumption} of the ${topToAnalyze.length} apartments looked at show 0 m³ for yesterday (no use, or their meter sent nothing), so only recent spikes could be checked in them.`,
+        );
+      }
+      if (withoutHistory > 0) {
+        notes.push(
+          `Recent spikes could not be checked in ${withoutHistory} apartment(s): fewer than 7 days of history, no earlier consumption to compare with, or an AquaTrack API error.`,
+        );
+      }
+
+      return result(joinLines([...lines, ...notes]), {
         buildingId: id,
         totalApartments: apts.length,
+        analyzed,
+        notes,
         risks: riskEntries,
       });
     }),
@@ -1465,8 +1522,12 @@ export function registerAquaTrackTools(
 
         const anomalies: Anomaly[] = [];
 
+        // With fewer than 6 values none can be more than 2σ away from the average.
+        const minValues = 6;
+
         // Building-level monthly anomalies
-        if (monthly.length >= 3) {
+        let buildingBreakdown: string;
+        if (monthly.length >= minValues) {
           const sorted = [...monthly].sort((a, b) =>
             a.month.localeCompare(b.month),
           );
@@ -1476,10 +1537,9 @@ export function registerAquaTrackTools(
             values.reduce((s, v) => s + (v - mean) ** 2, 0) / values.length;
           const stdDev = Math.sqrt(variance);
 
+          buildingBreakdown = `Building monthly: avg ${m3(mean)}, σ ${m3(stdDev)} (${sorted.length} months)`;
           lines.push("");
-          lines.push(
-            `Building monthly: avg ${m3(mean)}, σ ${m3(stdDev)} (${sorted.length} months)`,
-          );
+          lines.push(buildingBreakdown);
 
           for (const r of sorted) {
             const val = num(r.consumption);
@@ -1504,7 +1564,8 @@ export function registerAquaTrackTools(
             lines.push("  ✅ All months within normal range.");
           }
         } else {
-          lines.push("Not enough monthly data for building-level analysis.");
+          buildingBreakdown = `Not enough months with data to compare them (${monthly.length}).`;
+          lines.push(buildingBreakdown);
         }
 
         // Apartment-level for specific month
@@ -1522,8 +1583,7 @@ export function registerAquaTrackTools(
               id,
               targetMonth,
             );
-            // With fewer than 6 apartments none can be more than 2σ away from the average.
-            if (aptMonthly.length >= 6) {
+            if (aptMonthly.length >= minValues) {
               const values = aptMonthly.map((r) => num(r.consumption));
               const mean = values.reduce((s, v) => s + v, 0) / values.length;
               const variance =
@@ -1574,6 +1634,7 @@ export function registerAquaTrackTools(
         return result(joinLines(lines), {
           buildingId: id,
           anomalies,
+          buildingBreakdown,
           monthAnalyzed: targetMonth,
           apartmentBreakdown,
         });
@@ -1592,10 +1653,10 @@ export function registerAquaTrackTools(
     },
     withClient(async (client, a: z.infer<z.ZodObject<typeof buildingArgs>>) => {
       const id = await resolveBuildingId(client, a);
-      const [monthlyS, topS, centralsS, changeS] = await Promise.allSettled([
-        client.getBuildingMonthly(id, { months: 6 }),
+      const [monthly, top, devices, change] = await Promise.all([
+        emptyOn404(client.getBuildingMonthly(id, { months: 6 }), []),
         client.getTopConsumers(id, 10),
-        client.getCentralsByBuilding(id),
+        getDeviceReport(client, id),
         client.getBuildingDailyChange(id),
       ]);
 
@@ -1608,7 +1669,6 @@ export function registerAquaTrackTools(
       const recs: Recommendation[] = [];
 
       // Trend analysis
-      const monthly = monthlyS.status === "fulfilled" ? monthlyS.value : [];
       if (monthly.length >= 4) {
         const sorted = [...monthly].sort((a, b) =>
           a.month.localeCompare(b.month),
@@ -1630,12 +1690,19 @@ export function registerAquaTrackTools(
         }
       }
 
-      // Top consumers
-      const top = topS.status === "fulfilled" ? topS.value : [];
-      if (top.length >= 3) {
+      // Top consumers. Zeros are left out: they can be meters that sent nothing.
+      const consuming = top.filter((c) => num(c.totalConsumption) > 0);
+      if (consuming.length === 0) {
+        recs.push({
+          priority: "MEDIUM",
+          action:
+            "No apartment has consumption for yesterday, so usage could not be checked. Make sure the gateways and meters are sending readings.",
+        });
+      } else if (consuming.length >= 3) {
         const avg =
-          top.reduce((s, c) => s + num(c.totalConsumption), 0) / top.length;
-        const highConsumers = top.filter(
+          consuming.reduce((s, c) => s + num(c.totalConsumption), 0) /
+          consuming.length;
+        const highConsumers = consuming.filter(
           (c) => num(c.totalConsumption) > avg * 2,
         );
         if (highConsumers.length > 0) {
@@ -1649,23 +1716,30 @@ export function registerAquaTrackTools(
             estimatedSavings: `~${m3(round(excessPerDay * 30))} per month if reduced to average`,
           });
         }
-      }
-
-      // IoT health
-      const centrals = centralsS.status === "fulfilled" ? centralsS.value : [];
-      const inactiveCentrals = centrals.filter((c) => !c.isActive);
-      if (inactiveCentrals.length > 0) {
+      } else {
         recs.push({
-          priority: "MEDIUM",
-          action: `${inactiveCentrals.length} IoT gateway(s) are inactive. Schedule maintenance to restore real-time monitoring — unmonitored zones may have undetected leaks.`,
+          priority: "LOW",
+          action: `Only ${consuming.length} apartment(s) show more than 0 m³ for yesterday (${consuming.map((c) => `#${c.apartmentNumber}: ${m3(c.totalConsumption)}`).join(", ")}), too few to compare them. Check that this use is normal. 0 m³ can also mean that the meter sent nothing.`,
         });
       }
 
+      // IoT health
+      if (devices.gatewayAlerts.length > 0) {
+        recs.push({
+          priority: devices.level === "critical" ? "HIGH" : "MEDIUM",
+          action: `${devices.gatewayAlerts.join("; ")}. Check the power and internet connection — without readings, leaks go undetected.`,
+        });
+      }
+      for (const alert of devices.meterAlerts) {
+        const advice =
+          devices.gatewayAlerts.length > 0
+            ? "If their gateway has no signal, fix that first. Then check the battery and connection of the meters that stay silent."
+            : "Check the battery and connection of those meters.";
+        recs.push({ priority: "MEDIUM", action: `${alert} ${advice}` });
+      }
+
       // Day-over-day spike
-      const changePct =
-        changeS.status === "fulfilled"
-          ? (changeS.value?.changePercentage ?? 0)
-          : 0;
+      const changePct = change.changePercentage;
       if (changePct > 25) {
         recs.push({
           priority: "HIGH",
@@ -1678,7 +1752,7 @@ export function registerAquaTrackTools(
         recs.push({
           priority: "LOW",
           action:
-            "Building consumption is within normal ranges. Continue routine monitoring and schedule quarterly audits.",
+            "Nothing in the available data calls for a savings action. Continue routine monitoring and schedule quarterly audits.",
         });
       }
 
@@ -1695,10 +1769,14 @@ export function registerAquaTrackTools(
           lines.push(`   Potential savings: ${r.estimatedSavings}`);
         }
       }
+      lines.push(`IoT: ${devices.gatewaySummary}`, ...devices.notes);
 
       return result(joinLines(lines), {
         buildingId: id,
         recommendations: recs,
+        gatewaySummary: devices.gatewaySummary,
+        silentApartments: devices.silentApartments,
+        notes: devices.notes,
       });
     }),
   );
@@ -1708,35 +1786,28 @@ export function registerAquaTrackTools(
     {
       title: "Building health report",
       description:
-        "All-in-one diagnostic report for a building: health score (0-100), consumption summary, billing trend, top consumers, IoT status, leak risk indicators, and recommendations. This is the comprehensive 'check-up' for a building. (Do not call other diagnostic tools like detect_potential_leaks, identify_consumption_anomalies, or find_high_risk_apartments when using this report, as it already includes all necessary risk and anomaly indicators).",
+        "All-in-one diagnostic report for a building: health score (0-100), consumption summary, billing trend, top consumers, and IoT status. This is the comprehensive 'check-up' for a building. (It doesn't look for leaks or unusual use in each apartment. Call detect_potential_leaks, identify_consumption_anomalies, or find_high_risk_apartments alongside it only if the user asks about that).",
       inputSchema: { ...buildingArgs },
       annotations: READ_ONLY,
     },
     withClient(async (client, a: z.infer<z.ZodObject<typeof buildingArgs>>) => {
       const id = await resolveBuildingId(client, a);
-      const [buildingS, dailyS, changeS, monthlyS, topS, centralsS] =
-        await Promise.allSettled([
+      const [building, daily, change, monthly, top, devices] =
+        await Promise.all([
           client.getBuilding(id),
-          client.getBuildingDaily(id),
+          emptyOn404(client.getBuildingDaily(id), null),
           client.getBuildingDailyChange(id),
-          client.getBuildingMonthly(id, { months: 12 }),
+          emptyOn404(client.getBuildingMonthly(id, { months: 12 }), []),
           client.getTopConsumers(id, 10),
-          client.getCentralsByBuilding(id),
+          getDeviceReport(client, id),
         ]);
-
-      const name = buildingS.status === "fulfilled" ? buildingS.value.name : id;
-      const building =
-        buildingS.status === "fulfilled" ? buildingS.value : null;
 
       // Health score calculation
       let healthScore = 100;
       const issues: string[] = [];
 
       // Day-over-day change
-      const changePct =
-        changeS.status === "fulfilled"
-          ? (changeS.value?.changePercentage ?? 0)
-          : 0;
+      const changePct = change.changePercentage;
       if (Math.abs(changePct) > 30) {
         healthScore -= 20;
         issues.push(`Large daily swing: ${pct(changePct)}`);
@@ -1746,7 +1817,6 @@ export function registerAquaTrackTools(
       }
 
       // Monthly trend
-      const monthly = monthlyS.status === "fulfilled" ? monthlyS.value : [];
       if (monthly.length >= 4) {
         const sorted = [...monthly].sort((a, b) =>
           a.month.localeCompare(b.month),
@@ -1770,26 +1840,7 @@ export function registerAquaTrackTools(
         }
       }
 
-      // IoT health
-      const centrals = centralsS.status === "fulfilled" ? centralsS.value : [];
-      if (centrals.length > 0) {
-        const inactiveRatio =
-          centrals.filter((c) => !c.isActive).length / centrals.length;
-        if (inactiveRatio > 0.5) {
-          healthScore -= 20;
-          issues.push(
-            `${Math.round(inactiveRatio * 100)}% of IoT gateways inactive`,
-          );
-        } else if (inactiveRatio > 0) {
-          healthScore -= Math.round(inactiveRatio * 20);
-          issues.push(
-            `${centrals.filter((c) => !c.isActive).length} IoT gateway(s) down`,
-          );
-        }
-      }
-
       // Top consumer concentration
-      const top = topS.status === "fulfilled" ? topS.value : [];
       if (top.length >= 3) {
         const topTotal = top
           .slice(0, 3)
@@ -1801,6 +1852,19 @@ export function registerAquaTrackTools(
             `Top 3 apartments account for ${round((topTotal / allTotal) * 100)}% of consumption`,
           );
         }
+      }
+
+      // IoT health
+      issues.push(...devices.gatewayAlerts, ...devices.meterAlerts);
+      if (devices.level !== "ok") {
+        const highest = devices.level === "critical" ? 40 : 70;
+        healthScore = Math.min(healthScore, highest);
+      }
+
+      // Without consumption the building can't be called healthy
+      if (num(daily?.consumption) === 0) {
+        issues.push("Yesterday's consumption is missing or 0 m³");
+        healthScore = Math.min(healthScore, 70);
       }
 
       healthScore = Math.max(0, Math.min(100, healthScore));
@@ -1816,27 +1880,25 @@ export function registerAquaTrackTools(
 
       // Report
       const lines: (string | undefined)[] = [
-        `🏥 Building Health Report — ${name}`,
+        `🏥 Building Health Report — ${building.name}`,
         `Health Score: ${scoreEmoji} ${healthScore}/100 (${scoreLabel})`,
       ];
 
       // Building info
-      if (building) {
-        lines.push("");
-        lines.push(
-          `📍 ${building.address}${building.addressNumber ? ` ${building.addressNumber}` : ""}, ${building.municipality}`,
-        );
-        lines.push(
-          `${building.totalApartments} apartments${building.floors ? ` · ${building.floors} floors` : ""}`,
-        );
-      }
+      lines.push("");
+      lines.push(
+        `📍 ${building.address}${building.addressNumber ? ` ${building.addressNumber}` : ""}, ${building.municipality}`,
+      );
+      lines.push(
+        `${building.totalApartments} apartments${building.floors ? ` · ${building.floors} floors` : ""}`,
+      );
 
       // Yesterday's consumption
-      if (dailyS.status === "fulfilled" && dailyS.value) {
+      if (daily) {
         lines.push("");
         lines.push("── Yesterday ──");
         lines.push(
-          `Consumption: ${m3(dailyS.value.consumption)} (change: ${pct(changePct)})`,
+          `Consumption: ${m3(daily.consumption)} (change: ${pct(changePct)})`,
         );
       }
 
@@ -1874,12 +1936,9 @@ export function registerAquaTrackTools(
       }
 
       // IoT
-      if (centrals.length > 0) {
-        const active = centrals.filter((c) => c.isActive).length;
-        lines.push("");
-        lines.push("── IoT Gateways ──");
-        lines.push(`${active}/${centrals.length} active`);
-      }
+      lines.push("");
+      lines.push("── IoT Gateways ──");
+      lines.push(devices.gatewaySummary, ...devices.notes);
 
       // Issues & recommendations
       if (issues.length > 0) {
@@ -1893,12 +1952,15 @@ export function registerAquaTrackTools(
         healthScore,
         status: scoreLabel,
         issues,
+        notes: devices.notes,
         building,
-        yesterday: dailyS.status === "fulfilled" ? dailyS.value : null,
+        yesterday: daily,
         changePercentage: changePct,
         monthly,
         topConsumers: top,
-        centrals,
+        gatewaySummary: devices.gatewaySummary,
+        centrals: devices.gateways,
+        silentApartments: devices.silentApartments,
       });
     }),
   );

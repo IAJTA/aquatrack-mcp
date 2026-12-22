@@ -41,9 +41,19 @@ export interface ApartmentWithRelations {
   tenant: Party | null;
 }
 
+export interface ApartmentTotalInfo {
+  apartment: Apartment;
+  /** The last thing its meter sent. A negative value is an error code, not a reading. */
+  lastReading: { readingValue: number; timestamp: string } | null;
+  /** Null when nothing was saved, as without a meter; 0 also when the meter sent nothing. */
+  yesterdayConsumption: number | null;
+}
+
 export interface WaterReading {
   latestReading: string;
+  /** Water used today. Without a reading today it means nothing ("0.00" or "-"). */
   dailyConsumption: string;
+  hasReadingToday: boolean;
 }
 
 export interface DailyConsumptionPoint {
@@ -91,12 +101,22 @@ export interface TopConsumer {
 export interface Central {
   id: number;
   installationDate?: string | null;
+  /** A mark set by hand. The real connection is in CentralConnection. */
   isActive: boolean;
   wifiSsid?: string | null;
   macAddress?: string | null;
   buildingId?: string | null;
   createdAt?: string;
   updatedAt?: string;
+}
+
+export interface CentralConnection {
+  centralId: number;
+  /** "unknown": the API can't tell right now, for example just after it restarts. */
+  connectionStatus: "online" | "stale" | "offline" | "never_seen" | "unknown";
+  lastHeartbeatAt: string | null;
+  /** Seconds since the last heartbeat. */
+  ageSeconds: number | null;
 }
 
 export interface WaterMeter {

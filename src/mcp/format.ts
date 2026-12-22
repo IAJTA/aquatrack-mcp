@@ -18,6 +18,14 @@ export const bs = (v: unknown) => `Bs ${round(v, 2).toFixed(2)}`;
 export const pct = (v: unknown) =>
   `${round(v, 1) >= 0 ? "+" : ""}${round(v, 1)}%`;
 
+/** Whole minutes, hours or days: "5 minutes", "26 hours", "3 days". */
+export function duration(seconds: number): string {
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 120) return `${minutes} minutes`;
+  const hours = Math.floor(minutes / 60);
+  return hours < 48 ? `${hours} hours` : `${Math.floor(hours / 24)} days`;
+}
+
 export function joinLines(
   lines: (string | false | null | undefined)[],
 ): string {
