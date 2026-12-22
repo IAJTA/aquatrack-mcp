@@ -745,40 +745,22 @@ export function registerAquaTrackTools(
   server.registerTool(
     "recalculate_consumption",
     {
-      title: "Recalculate today's consumption",
+      title: "Create yesterday's missing building consumption",
       description:
-        "Safely re-run AquaTrack's daily consumption roll-up from the raw meter readings (normally scheduled automatically). Idempotent: it recomputes derived totals only and never creates, edits or deletes buildings, apartments, users or bills. Requires the 'admin' role.",
-      inputSchema: {
-        scope: z
-          .enum(["all", "buildings", "apartments"])
-          .optional()
-          .describe(
-            "Which roll-up to recompute: 'buildings', 'apartments', or 'all' (default).",
-          ),
-      },
+        "Create yesterday's consumption for the buildings that don't have it yet (AquaTrack normally does this by itself every night). Idempotent: it never changes consumption that already exists, doesn't calculate apartment consumption, and never creates, edits or deletes buildings, apartments, users or bills. NOTE: requires the 'super_admin' role; other roles will get a permission error.",
+      inputSchema: {},
       annotations: SAFE_TRIGGER,
     },
-    withClient(
-      async (client, a: { scope?: "all" | "buildings" | "apartments" }) => {
-        const scope = a.scope ?? "all";
-        const out: Record<string, unknown> = {};
-        const lines: string[] = [];
-        if (scope === "all" || scope === "buildings") {
-          const r = await client.recalculateBuildingDaily();
-          out.buildings = r;
-          lines.push(`Buildings: ${r.message ?? "recalculated"}`);
-        }
-        if (scope === "all" || scope === "apartments") {
-          const r = await client.recalculateApartmentsDaily();
-          out.apartments = r;
-          lines.push(`Apartments: ${r.message ?? "recalculated"}`);
-        }
-        return result(
-          joinLines(["Daily consumption recalculation triggered.", ...lines]),
-          out,
-        );
-      },
-    ),
+    withClient(async (client) => {
+      const r = await client.recalculateBuildingDaily();
+      return result(
+        joinLines([
+          "Daily consumption recalculation triggered.",
+          `Buildings: ${r.message ?? "recalculated"}`,
+        ]),
+        { buildings: r },
+      );
+    }),
   );
 
   // Analytical tools

@@ -171,7 +171,7 @@ claude mcp add aquatrack --type streamable-http \
 | `get_building_daily_change` | Cambio porcentual en consumo diario del edificio |
 | `list_centrals` | Gateways IoT de un edificio |
 | `list_water_meters` | Todos los medidores con salud de batería (super_admin) |
-| `recalculate_consumption` | Recalcula consumo diario (admin, idempotente) |
+| `recalculate_consumption` | Crea el consumo de ayer de los edificios que todavía no lo tienen, sin cambiar los que ya existen (super_admin, idempotente) |
 | `analyze_building_consumption` | Análisis profundo del consumo de un edificio (tendencias, costo) |
 | `detect_potential_leaks` | Detecta posibles fugas analizando anomalías en departamentos |
 | `generate_executive_summary` | Resumen ejecutivo del edificio (estado general, tendencias, alertas) |

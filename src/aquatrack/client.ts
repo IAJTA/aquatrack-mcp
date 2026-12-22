@@ -263,16 +263,6 @@ export class AquaTrackClient {
     return this.request("POST", "/api/v1/building-consumption/run-daily");
   }
 
-  recalculateApartmentsDaily(): Promise<{
-    message: string;
-    timestamp: string;
-  }> {
-    return this.request(
-      "POST",
-      "/api/v1/apartments-consumption/calculate-daily",
-    );
-  }
-
   private async request<T>(
     method: string,
     path: string,
