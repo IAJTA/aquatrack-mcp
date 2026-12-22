@@ -2,6 +2,7 @@ import type { Config } from "../config.ts";
 import type { Logger } from "../logger.ts";
 import type {
   ApartmentMonthlyByBuilding,
+  ApartmentTotalInfo,
   ApartmentWithRelations,
   Apartment,
   Building,
@@ -10,6 +11,7 @@ import type {
   BuildingDailyRun,
   BuildingMonthlyConsumption,
   Central,
+  CentralConnection,
   DailyConsumptionPoint,
   Profile,
   TopConsumer,
@@ -169,6 +171,13 @@ export class AquaTrackClient {
     );
   }
 
+  getApartmentsTotalInfo(buildingId: string): Promise<ApartmentTotalInfo[]> {
+    return this.request(
+      "GET",
+      `/api/v1/apartments/totalinfo/${encodeURIComponent(buildingId)}`,
+    );
+  }
+
   getApartment(id: string): Promise<Apartment> {
     return this.request("GET", `/api/v1/apartments/${encodeURIComponent(id)}`);
   }
@@ -253,6 +262,13 @@ export class AquaTrackClient {
     return this.request(
       "GET",
       `/api/v1/centrals/building/${encodeURIComponent(buildingId)}`,
+    );
+  }
+
+  getCentralConnections(buildingId: string): Promise<CentralConnection[]> {
+    return this.request(
+      "GET",
+      `/api/v1/centrals/building/${encodeURIComponent(buildingId)}/connectivity`,
     );
   }
 

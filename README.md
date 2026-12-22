@@ -165,11 +165,11 @@ claude mcp add aquatrack --type streamable-http \
 | `list_apartments` | Departamentos de un edificio |
 | `get_apartment` | Detalle de departamento + última lectura |
 | `get_apartment_consumption_history` | Consumo diario de un departamento (~30 días) |
-| `get_building_overview` | Resumen del edificio: consumo de ayer, cambio %, top consumidores, estado gateways |
+| `get_building_overview` | Resumen del edificio: consumo de ayer, cambio %, top consumidores, gateways conectados y medidores que dejaron de enviar |
 | `get_top_consumers` | Top consumidores de ayer en un edificio |
 | `get_building_billing` | Historial de facturación mensual (m³ y Bs) |
 | `get_building_daily_change` | Cambio porcentual en consumo diario del edificio |
-| `list_centrals` | Gateways IoT de un edificio |
+| `list_centrals` | Gateways IoT de un edificio: cuáles están conectados, desde cuándo no reporta cada uno y qué medidores dejaron de enviar |
 | `list_water_meters` | Todos los medidores con salud de batería (super_admin) |
 | `recalculate_consumption` | Crea el consumo de ayer de los edificios que todavía no lo tienen, sin cambiar los que ya existen (super_admin, idempotente) |
 | `analyze_building_consumption` | Análisis profundo del consumo de un edificio (tendencias, costo) |

@@ -13,6 +13,7 @@ import {
   AuthExpiredError,
 } from "../aquatrack/client.js";
 import type { Apartment } from "../aquatrack/types.js";
+import { describeConnection, getDeviceReport } from "./devices.js";
 import { bs, joinLines, m3, num, pct, result, round } from "./format.js";
 
 type Extra = RequestHandlerExtra<ServerRequest, ServerNotification>;
@@ -496,12 +497,12 @@ export function registerAquaTrackTools(
       ) => {
         const id = await resolveBuildingId(client, a);
         const limit = a.topLimit ?? 5;
-        const [building, daily, change, top, centrals] = await Promise.all([
+        const [building, daily, change, top, devices] = await Promise.all([
           client.getBuilding(id),
           emptyOn404(client.getBuildingDaily(id), null),
           client.getBuildingDailyChange(id),
           client.getTopConsumers(id, limit),
-          client.getCentralsByBuilding(id),
+          getDeviceReport(client, id),
         ]);
 
         const lines: string[] = [`Overview — ${building.name}`];
@@ -522,9 +523,11 @@ export function registerAquaTrackTools(
             ),
           );
         }
-        const active = centrals.filter((c) => c.isActive).length;
+        const deviceAlerts = [...devices.gatewayAlerts, ...devices.meterAlerts];
         lines.push(
-          `IoT gateways (centrals): ${active}/${centrals.length} active`,
+          `IoT: ${devices.gatewaySummary}`,
+          ...deviceAlerts.map((a) => `⚠️ ${a}`),
+          ...devices.notes,
         );
 
         return result(joinLines(lines), {
@@ -533,7 +536,11 @@ export function registerAquaTrackTools(
           yesterday: daily,
           changePercentage: change.changePercentage,
           topConsumers: top,
-          centrals,
+          gatewaySummary: devices.gatewaySummary,
+          centrals: devices.gateways,
+          deviceAlerts,
+          notes: devices.notes,
+          silentApartments: devices.silentApartments,
         });
       },
     ),
@@ -666,29 +673,33 @@ export function registerAquaTrackTools(
     {
       title: "List IoT gateways (centrals)",
       description:
-        "List the central gateway devices installed in a building and whether each is active, including Wi-Fi SSID, MAC and install date. Use to check device/connectivity health.",
+        "List the central gateway devices installed in a building and whether each is connected right now or for how long it has sent no signal, including Wi-Fi SSID, MAC and install date. Also tells which apartments have a meter that stopped sending readings. Use to check device/connectivity health. connectionStatus is the real connection; isActive is only a mark set by hand.",
       inputSchema: { ...buildingArgs },
       annotations: READ_ONLY,
     },
     withClient(async (client, a: z.infer<z.ZodObject<typeof buildingArgs>>) => {
       const id = await resolveBuildingId(client, a);
-      const centrals = await client.getCentralsByBuilding(id);
-      if (centrals.length === 0)
-        return result("No central gateways are registered for this building.", {
-          buildingId: id,
-          centrals,
-        });
-      const active = centrals.filter((c) => c.isActive).length;
-      const lines = centrals.map(
-        (c) =>
-          `• Central ${c.id} — ${c.isActive ? "🟢 active" : "🔴 inactive"}${c.wifiSsid ? ` · Wi-Fi: ${c.wifiSsid}` : ""}${c.macAddress ? ` · MAC: ${c.macAddress}` : ""}`,
-      );
+      const devices = await getDeviceReport(client, id);
       return result(
         joinLines([
-          `${active}/${centrals.length} gateway(s) active:`,
-          ...lines,
+          devices.gateways.length > 0
+            ? `${devices.gatewaySummary}:`
+            : "No central gateways are registered for this building.",
+          ...devices.gateways.map(
+            (c) =>
+              `• ${c.name} (ID ${c.id}) — ${describeConnection(c).join(" ")}${c.isActive ? "" : " · marked as inactive"}${c.wifiSsid ? ` · Wi-Fi: ${c.wifiSsid}` : ""}${c.macAddress ? ` · MAC: ${c.macAddress}` : ""}`,
+          ),
+          ...devices.meterAlerts.map((a) => `⚠️ ${a}`),
+          ...devices.notes,
         ]),
-        { buildingId: id, centrals },
+        {
+          buildingId: id,
+          gatewaySummary: devices.gatewaySummary,
+          centrals: devices.gateways,
+          deviceAlerts: [...devices.gatewayAlerts, ...devices.meterAlerts],
+          notes: devices.notes,
+          silentApartments: devices.silentApartments,
+        },
       );
     }),
   );
@@ -1056,14 +1067,14 @@ export function registerAquaTrackTools(
     },
     withClient(async (client, a: z.infer<z.ZodObject<typeof buildingArgs>>) => {
       const id = await resolveBuildingId(client, a);
-      const [building, daily, change, monthly, top, centrals] =
+      const [building, daily, change, monthly, top, devices] =
         await Promise.all([
           client.getBuilding(id),
           emptyOn404(client.getBuildingDaily(id), null),
           client.getBuildingDailyChange(id),
           emptyOn404(client.getBuildingMonthly(id, { months: 3 }), []),
           client.getTopConsumers(id, 5),
-          client.getCentralsByBuilding(id),
+          getDeviceReport(client, id),
         ]);
 
       const alerts: string[] = [];
@@ -1077,10 +1088,10 @@ export function registerAquaTrackTools(
         statusScore -= 1;
       }
 
-      const inactiveCentrals = centrals.filter((c) => !c.isActive);
-      if (inactiveCentrals.length > 0) {
-        alerts.push(`${inactiveCentrals.length} IoT gateway(s) inactive`);
-        statusScore -= inactiveCentrals.length;
+      alerts.push(...devices.gatewayAlerts, ...devices.meterAlerts);
+      if (devices.level !== "ok") {
+        const worst = devices.level === "critical" ? -3 : -1;
+        statusScore = Math.min(statusScore, worst);
       }
 
       // Without consumption there is nothing to call good
@@ -1135,11 +1146,7 @@ export function registerAquaTrackTools(
       }
 
       // IoT status
-      if (centrals.length > 0) {
-        const active = centrals.filter((c) => c.isActive).length;
-        lines.push("");
-        lines.push(`IoT: ${active}/${centrals.length} gateways active`);
-      }
+      lines.push("", `IoT: ${devices.gatewaySummary}`, ...devices.notes);
 
       // Alerts
       if (alerts.length > 0) {
@@ -1153,11 +1160,14 @@ export function registerAquaTrackTools(
         building,
         status: statusLabel,
         alerts,
+        notes: devices.notes,
         yesterday: daily,
         changePercentage: changePct,
         monthly,
         topConsumers: top,
-        centrals,
+        gatewaySummary: devices.gatewaySummary,
+        centrals: devices.gateways,
+        silentApartments: devices.silentApartments,
       });
     }),
   );
@@ -1324,11 +1334,13 @@ export function registerAquaTrackTools(
       const riskEntries: RiskEntry[] = [];
       const topMap = new Map(topConsumers.map((c) => [c.apartmentId, c]));
 
-      // Calculate average consumption from top consumers
+      // Calculate average consumption from top consumers. A meter that sent nothing counts as
+      // 0 m³ in the API: those zeros would lower the average and make normal use look high.
+      const consuming = topConsumers.filter((c) => num(c.totalConsumption) > 0);
       const avgConsumption =
-        topConsumers.length > 0
-          ? topConsumers.reduce((s, c) => s + num(c.totalConsumption), 0) /
-            topConsumers.length
+        consuming.length > 0
+          ? consuming.reduce((s, c) => s + num(c.totalConsumption), 0) /
+            consuming.length
           : 0;
       const p80Threshold = avgConsumption * 1.5;
 
@@ -1435,15 +1447,21 @@ export function registerAquaTrackTools(
           );
           lines.push(`     → ${r.recommendation}`);
         }
-      } else if (analyzed > 0) {
+      } else if (analyzed > 1) {
         notes.push(
           `✅ No high-risk apartments among yesterday's top ${analyzed} consumers.`,
         );
       }
 
+      if (consuming.length === 1) {
+        notes.push(
+          `Only #${consuming[0].apartmentNumber} shows more than 0 m³ for yesterday (${m3(consuming[0].totalConsumption)}), so it could not be compared with others.`,
+        );
+      }
+
       if (withoutConsumption > 0) {
         notes.push(
-          `${withoutConsumption} of the ${topToAnalyze.length} apartments looked at had no consumption yesterday, so only recent spikes could be checked in them.`,
+          `${withoutConsumption} of the ${topToAnalyze.length} apartments looked at show 0 m³ for yesterday (no use, or their meter sent nothing), so only recent spikes could be checked in them.`,
         );
       }
       if (withoutHistory > 0) {
@@ -1635,10 +1653,10 @@ export function registerAquaTrackTools(
     },
     withClient(async (client, a: z.infer<z.ZodObject<typeof buildingArgs>>) => {
       const id = await resolveBuildingId(client, a);
-      const [monthly, top, centrals, change] = await Promise.all([
+      const [monthly, top, devices, change] = await Promise.all([
         emptyOn404(client.getBuildingMonthly(id, { months: 6 }), []),
         client.getTopConsumers(id, 10),
-        client.getCentralsByBuilding(id),
+        getDeviceReport(client, id),
         client.getBuildingDailyChange(id),
       ]);
 
@@ -1672,17 +1690,19 @@ export function registerAquaTrackTools(
         }
       }
 
-      // Top consumers
-      if (!top.some((c) => num(c.totalConsumption) > 0)) {
+      // Top consumers. Zeros are left out: they can be meters that sent nothing.
+      const consuming = top.filter((c) => num(c.totalConsumption) > 0);
+      if (consuming.length === 0) {
         recs.push({
           priority: "MEDIUM",
           action:
             "No apartment has consumption for yesterday, so usage could not be checked. Make sure the gateways and meters are sending readings.",
         });
-      } else if (top.length >= 3) {
+      } else if (consuming.length >= 3) {
         const avg =
-          top.reduce((s, c) => s + num(c.totalConsumption), 0) / top.length;
-        const highConsumers = top.filter(
+          consuming.reduce((s, c) => s + num(c.totalConsumption), 0) /
+          consuming.length;
+        const highConsumers = consuming.filter(
           (c) => num(c.totalConsumption) > avg * 2,
         );
         if (highConsumers.length > 0) {
@@ -1696,15 +1716,26 @@ export function registerAquaTrackTools(
             estimatedSavings: `~${m3(round(excessPerDay * 30))} per month if reduced to average`,
           });
         }
+      } else {
+        recs.push({
+          priority: "LOW",
+          action: `Only ${consuming.length} apartment(s) show more than 0 m³ for yesterday (${consuming.map((c) => `#${c.apartmentNumber}: ${m3(c.totalConsumption)}`).join(", ")}), too few to compare them. Check that this use is normal. 0 m³ can also mean that the meter sent nothing.`,
+        });
       }
 
       // IoT health
-      const inactiveCentrals = centrals.filter((c) => !c.isActive);
-      if (inactiveCentrals.length > 0) {
+      if (devices.gatewayAlerts.length > 0) {
         recs.push({
-          priority: "MEDIUM",
-          action: `${inactiveCentrals.length} IoT gateway(s) are inactive. Schedule maintenance to restore real-time monitoring — unmonitored zones may have undetected leaks.`,
+          priority: devices.level === "critical" ? "HIGH" : "MEDIUM",
+          action: `${devices.gatewayAlerts.join("; ")}. Check the power and internet connection — without readings, leaks go undetected.`,
         });
+      }
+      for (const alert of devices.meterAlerts) {
+        const advice =
+          devices.gatewayAlerts.length > 0
+            ? "If their gateway has no signal, fix that first. Then check the battery and connection of the meters that stay silent."
+            : "Check the battery and connection of those meters.";
+        recs.push({ priority: "MEDIUM", action: `${alert} ${advice}` });
       }
 
       // Day-over-day spike
@@ -1738,10 +1769,14 @@ export function registerAquaTrackTools(
           lines.push(`   Potential savings: ${r.estimatedSavings}`);
         }
       }
+      lines.push(`IoT: ${devices.gatewaySummary}`, ...devices.notes);
 
       return result(joinLines(lines), {
         buildingId: id,
         recommendations: recs,
+        gatewaySummary: devices.gatewaySummary,
+        silentApartments: devices.silentApartments,
+        notes: devices.notes,
       });
     }),
   );
@@ -1757,14 +1792,14 @@ export function registerAquaTrackTools(
     },
     withClient(async (client, a: z.infer<z.ZodObject<typeof buildingArgs>>) => {
       const id = await resolveBuildingId(client, a);
-      const [building, daily, change, monthly, top, centrals] =
+      const [building, daily, change, monthly, top, devices] =
         await Promise.all([
           client.getBuilding(id),
           emptyOn404(client.getBuildingDaily(id), null),
           client.getBuildingDailyChange(id),
           emptyOn404(client.getBuildingMonthly(id, { months: 12 }), []),
           client.getTopConsumers(id, 10),
-          client.getCentralsByBuilding(id),
+          getDeviceReport(client, id),
         ]);
 
       // Health score calculation
@@ -1805,23 +1840,6 @@ export function registerAquaTrackTools(
         }
       }
 
-      // IoT health
-      if (centrals.length > 0) {
-        const inactiveRatio =
-          centrals.filter((c) => !c.isActive).length / centrals.length;
-        if (inactiveRatio > 0.5) {
-          healthScore -= 20;
-          issues.push(
-            `${Math.round(inactiveRatio * 100)}% of IoT gateways inactive`,
-          );
-        } else if (inactiveRatio > 0) {
-          healthScore -= Math.round(inactiveRatio * 20);
-          issues.push(
-            `${centrals.filter((c) => !c.isActive).length} IoT gateway(s) down`,
-          );
-        }
-      }
-
       // Top consumer concentration
       if (top.length >= 3) {
         const topTotal = top
@@ -1834,6 +1852,13 @@ export function registerAquaTrackTools(
             `Top 3 apartments account for ${round((topTotal / allTotal) * 100)}% of consumption`,
           );
         }
+      }
+
+      // IoT health
+      issues.push(...devices.gatewayAlerts, ...devices.meterAlerts);
+      if (devices.level !== "ok") {
+        const highest = devices.level === "critical" ? 40 : 70;
+        healthScore = Math.min(healthScore, highest);
       }
 
       // Without consumption the building can't be called healthy
@@ -1911,12 +1936,9 @@ export function registerAquaTrackTools(
       }
 
       // IoT
-      if (centrals.length > 0) {
-        const active = centrals.filter((c) => c.isActive).length;
-        lines.push("");
-        lines.push("── IoT Gateways ──");
-        lines.push(`${active}/${centrals.length} active`);
-      }
+      lines.push("");
+      lines.push("── IoT Gateways ──");
+      lines.push(devices.gatewaySummary, ...devices.notes);
 
       // Issues & recommendations
       if (issues.length > 0) {
@@ -1930,12 +1952,15 @@ export function registerAquaTrackTools(
         healthScore,
         status: scoreLabel,
         issues,
+        notes: devices.notes,
         building,
         yesterday: daily,
         changePercentage: changePct,
         monthly,
         topConsumers: top,
-        centrals,
+        gatewaySummary: devices.gatewaySummary,
+        centrals: devices.gateways,
+        silentApartments: devices.silentApartments,
       });
     }),
   );
