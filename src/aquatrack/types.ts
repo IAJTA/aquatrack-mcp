@@ -60,6 +60,15 @@ export interface BuildingDailyChange {
   changePercentage: number;
 }
 
+export interface BuildingDailyRun {
+  message: string;
+  processedBuildings: number;
+  successCount: number;
+  /** Buildings that already had the day. Older API versions don't send it and count them in failedCount. */
+  skippedCount?: number;
+  failedCount: number;
+}
+
 export interface BuildingMonthlyConsumption {
   id: string;
   buildingId: string;

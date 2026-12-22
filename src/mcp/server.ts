@@ -16,7 +16,7 @@ The connected account has one of four roles — adapt to it (call whoami if unsu
 
 Tips:
 - get_building_overview is the fastest way to summarize a building's current water situation (admins).
-- Monthly billing is m³ and payments are Bs (Bolivianos); daily series are in litres.
+- Consumption is in m³, both daily and monthly; payments are in Bs (Bolivianos).
 - recalculate_consumption creates yesterday's consumption for the buildings that don't have it yet; it never
   changes consumption that already exists, buildings, tenants or bills.
 - If a tool returns a 403/role error, tell the user which role is required rather than retrying.`;
