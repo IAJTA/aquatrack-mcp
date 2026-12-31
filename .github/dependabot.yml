@@ -1,0 +1,17 @@
+# Dependabot opens security PRs against the default branch, never develop.
+# Do not merge, close or retarget them: take the fix into develop, and
+# Dependabot closes its PR once the fix reaches the default branch.
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    # Security updates only: 0 turns off the PRs for routine version updates.
+    open-pull-requests-limit: 0
+    groups:
+      # One PR with every security fix instead of one PR per package.
+      security:
+        applies-to: security-updates
+        patterns:
+          - '*'
